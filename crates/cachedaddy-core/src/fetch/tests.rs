@@ -61,6 +61,7 @@ mod logging;
 mod memory;
 mod min_age;
 mod parts;
+mod pool;
 mod proto;
 mod ranges;
 mod ratelimit;

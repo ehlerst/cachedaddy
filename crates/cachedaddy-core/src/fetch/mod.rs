@@ -766,6 +766,20 @@ fn spool_body(spool: Spool, size: u64) -> ByteStream {
     })
 }
 
+/// The whole spool as [`spool_body`] gives it, read on the thread that polls it: for work on
+/// the blocking pool that drives the body with `block_on`, which must never wait for a thread
+/// of the pool's own ([`Spool::read_at_here`]).
+fn spool_body_here(spool: Spool, size: u64) -> ByteStream {
+    unfold((spool, 0u64), move |(spool, offset)| async move {
+        if offset >= size {
+            return None;
+        }
+        let read = spool.read_at_here(offset, size - offset).await;
+        let offset = offset + read.as_ref().map_or(size, |chunk| chunk.len() as u64);
+        Some((read, (spool, offset)))
+    })
+}
+
 /// A task stopped when this is dropped: a fetch's lease renewal, with the fetch.
 struct AbortOnDrop<T>(JoinHandle<T>);
 

@@ -120,12 +120,22 @@ impl Spool {
     /// Writes `chunk` at `offset`, on the blocking pool; to the tail in memory once the spool
     /// has one.
     pub(crate) async fn write_at(&self, offset: u64, chunk: Bytes) -> io::Result<()> {
+        self.write(offset, chunk, On::Pool).await
+    }
+
+    /// Writes as [`Spool::write_at`] does, but on the calling thread: for work already on the
+    /// blocking pool ([`On::Here`]).
+    pub(crate) async fn write_at_here(&self, offset: u64, chunk: Bytes) -> io::Result<()> {
+        self.write(offset, chunk, On::Here).await
+    }
+
+    async fn write(&self, offset: u64, chunk: Bytes, on: On) -> io::Result<()> {
         if self.in_memory() {
             return self.tail.push(offset, chunk).await;
         }
         let file = Arc::clone(&self.file);
         let len = chunk.len() as u64;
-        blocking(move || file.write_all_at(&chunk, offset)).await?;
+        on.run(move || file.write_all_at(&chunk, offset)).await?;
         if let Some(room) = self.room.get() {
             room.wrote(len);
         }
@@ -135,6 +145,16 @@ impl Spool {
     /// Reads up to [`CHUNK`] bytes at `offset`, at most `limit` of them, on the blocking pool,
     /// or from the tail in memory past the bytes on the disk.
     pub(crate) async fn read_at(&self, offset: u64, limit: u64) -> io::Result<Bytes> {
+        self.read(offset, limit, On::Pool).await
+    }
+
+    /// Reads as [`Spool::read_at`] does, but on the calling thread: for work already on the
+    /// blocking pool ([`On::Here`]).
+    pub(crate) async fn read_at_here(&self, offset: u64, limit: u64) -> io::Result<Bytes> {
+        self.read(offset, limit, On::Here).await
+    }
+
+    async fn read(&self, offset: u64, limit: u64, on: On) -> io::Result<Bytes> {
         let limit = match self.tail.from() {
             Some(from) if offset >= from => return self.tail.read(offset, limit.min(CHUNK)),
             Some(from) => limit.min(from - offset),
@@ -142,7 +162,7 @@ impl Spool {
         };
         let file = Arc::clone(&self.file);
         let len = usize::try_from(limit.min(CHUNK)).unwrap_or(0);
-        blocking(move || {
+        on.run(move || {
             let mut buffer = BytesMut::zeroed(len);
             let mut filled = 0;
             while filled < len {
@@ -195,6 +215,30 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(io::Error::other)?
+}
+
+/// Where a spool's file I/O runs.
+#[derive(Debug, Clone, Copy)]
+enum On {
+    /// On the blocking pool, off the runtime's workers.
+    Pool,
+    /// On the calling thread, for work that is itself on the blocking pool (a rewrite, a
+    /// coding) and drives its streams with `block_on`. Not on the pool: once every one of the
+    /// pool's threads held such work, each waiting for an I/O that needed a thread of its own,
+    /// none would ever run.
+    Here,
+}
+
+impl On {
+    async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        match self {
+            Self::Pool => blocking(work).await,
+            Self::Here => work(),
+        }
+    }
 }
 
 #[cfg(test)]
