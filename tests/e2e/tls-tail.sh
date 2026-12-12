@@ -3,9 +3,10 @@
 # not when the idle keep-alive connection is closed. Bursts of parallel requests on fresh
 # connections (socket buffers under pressure, so writes are cut short) are timed, and a request
 # slower than E2E_TLS_TAIL_STALL seconds is a stall. Two kinds of hit:
-#   docs   compressible documents (a mutable class, .json): served by the core's own HTTP/1 path
-#          frame by frame, encrypted by rustls (the docs, *Kernel TLS*: a response that is not a
-#          file stays in rustls); with --compressed, their zstd variants;
+#   docs   compressible documents (a mutable class, .json): with --compressed, their stored zstd
+#          variants, sent from the blob's file as any hit is (the docs, *Kernel TLS*); without,
+#          the stored bytes, which are a file too; only a document decoded as it streams is
+#          served frame by frame and encrypted by rustls;
 #   files  artefacts (an immutable class, .bin): sent from the page cache with `sendfile`, the
 #          connection moved into the kernel's TLS first (when the kernel has it).
 # Its own unit on the server.

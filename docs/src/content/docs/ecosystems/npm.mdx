@@ -121,7 +121,7 @@ interleaved with the same build serving packuments plain): a warm `npm install` 
 lockfile (365 packages, an empty client cache) took a median of 10.6 s (9.8 to 11.7) against
 9.4 s (8.5 to 10.5), because npm spent 1.9 s more CPU inflating 435 MB of gzip (11.2 s against
 9.4 s of user time); the server spent less (0.41 s against 0.68 s of CPU, and no decoding in its
-profile: it serves the stored gzip variant as it is). The coded answers moved 111 MB instead of
+profile: it serves the stored gzip variant as it is, from its local file with `sendfile`). The coded answers moved 111 MB instead of
 435 MB, so below about 1.4 Gbit/s between client and cache they are the faster ones as well, and
 `npm ci` from a lockfile, which asks for no packument, took 3.4 s either way.
 

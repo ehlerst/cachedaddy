@@ -24,8 +24,8 @@ use super::memory::Reservation;
 use super::none_match;
 use super::upstream::Answer;
 use super::{
-    Inner, Job, REWRITE_FACTOR, coded, coding, entry_headers, kept_headers, spool_body, validators,
-    with_kept,
+    Inner, Job, REWRITE_FACTOR, coded, coding, entry_headers, kept_headers, spool_body_here,
+    validators, with_kept,
 };
 use crate::body::Body;
 use crate::handler::Response;
@@ -65,7 +65,7 @@ impl Inner {
         let done = self
             .heavy
             .run(size, move || {
-                let mut body = spool_body(spool, size);
+                let mut body = spool_body_here(spool, size);
                 if let Some(coding) = coding {
                     body = coding::decode(coding, body);
                 }

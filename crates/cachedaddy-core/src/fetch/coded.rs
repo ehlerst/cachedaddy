@@ -34,7 +34,7 @@ use super::spool::{Slot, Spool};
 use super::stream::next;
 use super::{
     Held, Inner, attributes, length, none_match, once, plain, served_etag, served_headers,
-    set_cache_control, spool_body, streamed_not_modified, unmodified_since,
+    set_cache_control, spool_body, spool_body_here, streamed_not_modified, unmodified_since,
 };
 use crate::body::Body;
 use crate::handler::Response;
@@ -90,9 +90,11 @@ pub(super) enum Source {
 }
 
 impl Source {
+    /// The document as a body, read on the thread that polls it: a derivation drives it on the
+    /// blocking pool ([`spool_body_here`]).
     fn stream(&self) -> ByteStream {
         match self {
-            Self::Spool(spool, size) => spool_body(spool.clone(), *size),
+            Self::Spool(spool, size) => spool_body_here(spool.clone(), *size),
             Self::Bytes(bytes) => once(bytes.clone()),
         }
     }
@@ -149,8 +151,20 @@ enum Choice {
     Decoded(Coding, Option<(Entry, HashedKey, Pin)>),
 }
 
+/// Where the bytes a coded response sends as stored are, on this replica's disk.
+enum Local {
+    /// The blob's local file, of the size its entry names.
+    File(Arc<std::fs::File>, u64),
+    /// Gone, or not the object its entry names.
+    Gone,
+    /// Not looked for (a `HEAD`, or bytes to decode), or the store keeps no local file.
+    None,
+}
+
 /// Writes `body` to `spool`, hashing it: its digest and length. Stops with [`BelowFloor`] once
 /// the blob store's disk is below its free-space floor.
+/// Written on the thread that polls it: a derivation drives it on the blocking pool
+/// ([`Spool::write_at_here`]).
 async fn write_hashed(
     spool: &Spool,
     mut body: ByteStream,
@@ -165,7 +179,7 @@ async fn write_hashed(
         }
         hasher.update(&chunk);
         let len = chunk.len() as u64;
-        spool.write_at(written, chunk).await?;
+        spool.write_at_here(written, chunk).await?;
         written += len;
     }
     Ok((Digest::from_bytes(hasher.finalize().into()), written))
@@ -367,8 +381,30 @@ impl Inner {
             if let Some(size) = size {
                 headers.insert(header::CONTENT_LENGTH, length(size));
             }
+            let local = match (request.method == Method::Head, decoder, size) {
+                // Bytes served as stored (the entry's, or a variant's): from the blob's local
+                // file when the store keeps one, as any other hit is, so they go out with
+                // `sendfile` (the docs, *Compression*).
+                (false, None, Some(size)) => match self.blob.open_local(digest).await {
+                    Ok(Some(blob)) if blob.size == size => Local::File(blob.file, size),
+                    // Not the object the entry names: as if it were gone.
+                    Ok(Some(_)) | Err(Error::NotFound) => Local::Gone,
+                    Err(error) => return Err(error),
+                    Ok(None) => Local::None,
+                },
+                _ => Local::None,
+            };
             let body = if request.method == Method::Head {
                 self.blob.head(digest).await?.map(|_| Body::empty())
+            } else if let Local::File(file, size) = local {
+                let guard = (
+                    pin.take(),
+                    second.take().map(|(_, pin)| pin),
+                    self.read_mark(digest),
+                );
+                Some(Body::file(file, 0, size, Box::new(guard)))
+            } else if let Local::Gone = local {
+                None
             } else {
                 match self.blob.get(digest, ByteRange::FULL).await {
                     Ok(stream) => {

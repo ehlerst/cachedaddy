@@ -31,7 +31,10 @@ documents, PyPI's pages, the generic cache's mutable JSON and text by extension)
   nothing new; an evicted variant is served by decoding until the next fetch derives it again.
 - *Clients.* Each gets the best coding its `Accept-Encoding` accepts, by quality and on a tie
   zstd, then brotli, then gzip (`*` stands for those it does not name; `q=0` refuses), with
-  `Content-Encoding`, `Content-Length` and `Vary: Accept-Encoding`; a client that accepts none,
+  `Content-Encoding`, `Content-Length` and `Vary: Accept-Encoding`, its stored bytes sent from
+  the blob's local file as any other hit's are (`sendfile`, and kernel TLS; see
+  [*Serving a hit*](/concepts/performance)), streamed only from a store with no local files;
+  a client that accepts none,
   or sends no `Accept-Encoding` (apt), gets the document decoded as it streams, from the gzip
   variant when there is one (32 KiB of window, against zstd's 8 MiB and brotli's 16 MiB, each
   reserved from the memory cap while it decodes), without a length. A decoded body ends only when

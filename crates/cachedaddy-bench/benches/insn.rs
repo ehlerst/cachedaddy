@@ -14,6 +14,9 @@
 //!   `etag`, `last-modified`, `cache-control`, beside ones a cache does not keep): the costs that
 //!   grow with the fields, which `hit-small`'s bare request and answer leave out;
 //! - `hit-large`: the same for a 4 MiB entry (the head, then `sendfile` in two windows);
+//! - `hit-doc`: a warm hit of a compressible 256 KiB JSON document (a packument's shape), asked
+//!   as npm asks (`accept-encoding: gzip, deflate`), so served as its stored gzip variant: the
+//!   coded path's choice of variant, then the variant's bytes;
 //! - `fill`: a cold fill of a 1 MiB object, each iteration a new one: fetched from the upstream,
 //!   hashed while it streams to the client and the spool, then committed to the stores (the blob
 //!   written, the entry in redb), waited for until the fetcher is idle.
@@ -53,8 +56,13 @@ const SMALL: usize = 10 * 1024;
 const LARGE: usize = 4 * 1024 * 1024;
 /// Each cold fill's object.
 const FILL: usize = 1024 * 1024;
+/// The compressible document (`hit-doc`).
+const DOC: usize = 256 * 1024;
 
-const SCENARIOS: [&str; 4] = ["hit-small", "hit-fields", "hit-large", "fill"];
+const SCENARIOS: [&str; 5] = ["hit-small", "hit-fields", "hit-large", "hit-doc", "fill"];
+
+/// The fields npm sends after `host` when it asks for a packument (`hit-doc`).
+const DOC_FIELDS: &str = "accept: application/json\r\naccept-encoding: gzip, deflate\r\n";
 
 /// A typical client's fields after `host` (`hit-fields`).
 const REQUEST_FIELDS: &str = "user-agent: pip/24.0 CPython/3.12.3 Linux/6.8.0\r\n\
@@ -152,6 +160,17 @@ async fn run(scenario: &str, iterations: usize, log: bool) -> (Cache, Client) {
                 assert_eq!(client.get(path, fields, &[]).await, len);
             }
         }
+        "hit-doc" => {
+            let path = "/files/docs/index.json";
+            // The fill, which derives the variants, then a first hit, of the gzip variant.
+            assert_eq!(client.get(path, DOC_FIELDS, &[]).await, DOC);
+            cache.fetcher.idle().await;
+            let len = client.get(path, DOC_FIELDS, &["content-encoding"]).await;
+            assert!(len * 4 < DOC, "the gzip variant: {len} bytes");
+            for _ in 0..iterations {
+                assert_eq!(client.get(path, DOC_FIELDS, &[]).await, len);
+            }
+        }
         "fill" => {
             for i in 0..iterations {
                 assert_eq!(
@@ -209,7 +228,10 @@ impl Cache {
             max_size = "1GiB"
             upstream = "http://{upstream}"
             paths = ["/files/**"]
-            rules = [{{ path = "/files/**", class = "immutable" }}]
+            rules = [
+                {{ path = "/files/docs/**", class = "mutable", ttl = "1d" }},
+                {{ path = "/files/**", class = "immutable" }},
+            ]
 
             [blob]
             type = "fs"
@@ -325,17 +347,20 @@ fn scratch() -> tempfile::TempDir {
     scratch
 }
 
-/// The upstream: `/files/small.bin` and `/files/large.bin`, and `/files/fill/<n>.bin`, each a
-/// 1 MiB object of its own (its first bytes are `n`), so every fill commits a new blob.
+/// The upstream: `/files/small.bin`, `/files/large.bin`, `/files/docs/index.json`, and
+/// `/files/fill/<n>.bin`, each a 1 MiB object of its own (its first bytes are `n`), so every
+/// fill commits a new blob.
 async fn upstream() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = listener.local_addr().expect("its address");
     let small = pattern(SMALL);
     let large = pattern(LARGE);
     let fill = pattern(FILL);
+    let doc = document();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (small, large, fill) = (small.clone(), large.clone(), fill.clone());
+            let (small, large, fill, doc) =
+                (small.clone(), large.clone(), fill.clone(), doc.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: http::Request<_>| {
                     let path = request.uri().path();
@@ -343,6 +368,8 @@ async fn upstream() -> SocketAddr {
                         Some(Frames::one(small.clone()))
                     } else if path == "/files/large.bin" {
                         Some(Frames::one(large.clone()))
+                    } else if path == "/files/docs/index.json" {
+                        Some(Frames::one(doc.clone()))
                     } else {
                         path.strip_prefix("/files/fill/")
                             .and_then(|name| name.strip_suffix(".bin"))
@@ -384,6 +411,26 @@ fn pattern(len: usize) -> Bytes {
     }
     bytes.truncate(len);
     bytes.into()
+}
+
+/// The compressible document: `DOC` bytes of JSON in a packument's shape, listing versions.
+fn document() -> Bytes {
+    use std::fmt::Write as _;
+    let mut json = String::from("{\"name\":\"example\",\"versions\":{");
+    let mut n = 0;
+    while json.len() < DOC - 300 {
+        write!(
+            json,
+            "\"1.{n}.0\":{{\"name\":\"example\",\"version\":\"1.{n}.0\",\"dist\":{{\
+             \"tarball\":\"https://registry.example.org/example/-/example-1.{n}.0.tgz\",\
+             \"shasum\":\"{n:040x}\"}}}},"
+        )
+        .expect("written");
+        n += 1;
+    }
+    json.push_str("\"0.0.0\":{}}}");
+    json.extend(std::iter::repeat_n(' ', DOC - json.len()));
+    json.into()
 }
 
 /// A body of up to two frames with its exact length: a fill's own first eight bytes, then the
