@@ -223,3 +223,60 @@ async fn a_large_packument_travels_coded_both_ways() {
     assert!(warm_zstd <= warm_after, "{warm_zstd} > {warm_after}");
     h.stop().await;
 }
+
+/// A coded document's hit that sends bytes as stored (the entry's, or a stored variant's) has
+/// the blob's local file as its body, as any other hit has, so it goes out with `sendfile`; one
+/// decoded on the way streams. The bytes, the length and the bytes counted served are the same
+/// either way.
+#[tokio::test]
+async fn a_coded_hit_sends_the_stored_bytes_as_a_file() {
+    let plain = document(20_000);
+    for upstream in ["identity", "gzip", "zstd"] {
+        let h = Harness::new().await;
+        let path = format!("/g/coded/{upstream}/20000");
+        h.get_with(&path, &[("accept-encoding", "gzip")]).await;
+        for (accept, served) in [
+            ("zstd", "zstd"),
+            ("br", "br"),
+            ("gzip", "gzip"),
+            ("identity", ""),
+            ("", ""),
+        ] {
+            let mut fields = vec![];
+            if !accept.is_empty() {
+                fields.push(("accept-encoding", accept));
+            }
+            let before = h.metric("cachedaddy_bytes_served_bytes_total");
+            let reply = h.get_with(&path, &fields).await;
+            assert_eq!(reply.status, 200, "{upstream}, {accept:?}: {reply:?}");
+            assert_eq!(reply.header("content-encoding"), served, "{upstream}");
+            let body = reply.body.clone().unwrap();
+            assert!(
+                decoded(coding_named(served), body.clone()).await == plain,
+                "{upstream}, {accept:?}: the document"
+            );
+            let len = u64::try_from(body.len()).unwrap();
+            assert_eq!(
+                h.metric("cachedaddy_bytes_served_bytes_total") - before,
+                len,
+                "{upstream}, {accept:?}: counted served"
+            );
+            if served.is_empty() && upstream != "identity" {
+                assert_eq!(h.last_span(), None, "{upstream}, {accept:?}: decoded");
+                assert_eq!(reply.header("content-length"), "", "{upstream}");
+            } else {
+                assert_eq!(h.last_span(), Some(len), "{upstream}, {accept:?}: a file");
+                assert_eq!(reply.header("content-length"), len.to_string());
+            }
+            let etag = reply.header("etag").to_owned();
+            fields.push(("if-none-match", &etag));
+            let again = h.get_with(&path, &fields).await;
+            assert_eq!(again.status, 304, "{upstream}, {accept:?}");
+            assert_eq!(h.last_span(), None, "{upstream}, {accept:?}: 304");
+        }
+        let head = Reply::read(h.send("HEAD", &path, &[("accept-encoding", "zstd")]).await).await;
+        assert_eq!(head.header("content-encoding"), "zstd", "{upstream}: HEAD");
+        assert_eq!(h.last_span(), None, "{upstream}: HEAD");
+        h.stop().await;
+    }
+}

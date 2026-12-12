@@ -27,6 +27,7 @@ use super::coding::{self, Coding};
 use super::stream::{next, unfold};
 use super::{Fetcher, Options};
 use crate::body::Body;
+use crate::handler::Handler;
 use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
 use crate::tests::ClosedPort;
@@ -359,6 +360,58 @@ pub(crate) struct Harness {
     pub(crate) internal: Option<SocketAddr>,
     /// How many plans the test protocol has made from a document's bytes.
     pub(crate) resolved: Arc<AtomicUsize>,
+    /// For each response the fetcher returned, in order, the length of its body's file span, or
+    /// `None` when its body is not one ([`Spanned`]).
+    spans: Spans,
+}
+
+/// The file spans of the responses the fetcher returned ([`Harness::last_span`]).
+type Spans = Arc<Mutex<Vec<Option<u64>>>>;
+
+/// The fetcher, noting whether each response's body is a file span: what the listener sends
+/// with `sendfile`, or moves into kernel TLS.
+#[derive(Debug)]
+struct Spanned {
+    fetcher: Arc<Fetcher>,
+    spans: Spans,
+}
+
+impl Handler for Spanned {
+    fn serve(
+        &self,
+        route: Arc<Route>,
+        request: cachedaddy_api::Request,
+        plan: cachedaddy_api::Plan,
+    ) -> cachedaddy_api::BoxFuture<'static, Result<crate::handler::Response>> {
+        let served = Handler::serve(&*self.fetcher, route, request, plan);
+        let spans = Arc::clone(&self.spans);
+        Box::pin(async move {
+            let response = served.await;
+            if let Ok(response) = &response {
+                let span = response.body().file_span().map(|(_, _, len)| len);
+                spans.lock().unwrap().push(span);
+            }
+            response
+        })
+    }
+
+    fn upload(
+        &self,
+        route: Arc<Route>,
+        request: cachedaddy_api::Request,
+        plan: cachedaddy_api::Plan,
+        body: cachedaddy_api::ByteStream,
+    ) -> cachedaddy_api::BoxFuture<'static, Result<crate::handler::Response>> {
+        Handler::upload(&*self.fetcher, route, request, plan, body)
+    }
+
+    fn idle(&self) -> cachedaddy_api::BoxFuture<'static, ()> {
+        Handler::idle(&*self.fetcher)
+    }
+
+    fn abort(&self) -> cachedaddy_api::BoxFuture<'static, usize> {
+        Handler::abort(&*self.fetcher)
+    }
 }
 
 /// Wraps the stores the harness opens, as a test double does.
@@ -514,6 +567,7 @@ impl Harness {
             http_version: None,
             labels: crate::route::Labels::default(),
         };
+        let spans = Spans::default();
         let server = Server::start(
             Spec {
                 listeners: vec![Listener::new(SocketAddr::from(([127, 0, 0, 1], 0)))],
@@ -525,7 +579,10 @@ impl Harness {
                 routes: RouteTable::new(vec![route]).unwrap(),
                 certificates: crate::Certificates::new(),
             },
-            Arc::clone(&fetcher) as _,
+            Arc::new(Spanned {
+                fetcher: Arc::clone(&fetcher),
+                spans: Arc::clone(&spans),
+            }),
             Arc::clone(&metrics),
             crate::Inherited::default(),
         )
@@ -545,7 +602,14 @@ impl Harness {
             metrics,
             internal,
             resolved,
+            spans,
         }
+    }
+
+    /// The length of the file span the fetcher's last response had as its body, or `None` when
+    /// its body was not one.
+    pub(crate) fn last_span(&self) -> Option<u64> {
+        *self.spans.lock().unwrap().last().expect("a response")
     }
 
     /// Sends a request and returns the response with its body unread.
@@ -582,7 +646,7 @@ impl Harness {
     pub(crate) async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
         let before = self.metric(REQUESTS);
         let reply = Reply::read(self.send("GET", path, headers).await).await;
-        self.fetcher.idle().await;
+        Handler::idle(&*self.fetcher).await;
         self.recorded(before).await;
         reply
     }
@@ -619,7 +683,7 @@ impl Harness {
             .unwrap();
         let before = self.metric(REQUESTS);
         let reply = Reply::read(sender.send_request(request).await.unwrap()).await;
-        self.fetcher.idle().await;
+        Handler::idle(&*self.fetcher).await;
         self.recorded(before).await;
         reply
     }

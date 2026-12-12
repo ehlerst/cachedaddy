@@ -149,6 +149,16 @@ enum Choice {
     Decoded(Coding, Option<(Entry, HashedKey, Pin)>),
 }
 
+/// Where the bytes a coded response sends as stored are, on this replica's disk.
+enum Local {
+    /// The blob's local file, of the size its entry names.
+    File(Arc<std::fs::File>, u64),
+    /// Gone, or not the object its entry names.
+    Gone,
+    /// Not looked for (a `HEAD`, or bytes to decode), or the store keeps no local file.
+    None,
+}
+
 /// Writes `body` to `spool`, hashing it: its digest and length. Stops with [`BelowFloor`] once
 /// the blob store's disk is below its free-space floor.
 async fn write_hashed(
@@ -367,8 +377,30 @@ impl Inner {
             if let Some(size) = size {
                 headers.insert(header::CONTENT_LENGTH, length(size));
             }
+            let local = match (request.method == Method::Head, decoder, size) {
+                // Bytes served as stored (the entry's, or a variant's): from the blob's local
+                // file when the store keeps one, as any other hit is, so they go out with
+                // `sendfile` (the docs, *Compression*).
+                (false, None, Some(size)) => match self.blob.open_local(digest).await {
+                    Ok(Some(blob)) if blob.size == size => Local::File(blob.file, size),
+                    // Not the object the entry names: as if it were gone.
+                    Ok(Some(_)) | Err(Error::NotFound) => Local::Gone,
+                    Err(error) => return Err(error),
+                    Ok(None) => Local::None,
+                },
+                _ => Local::None,
+            };
             let body = if request.method == Method::Head {
                 self.blob.head(digest).await?.map(|_| Body::empty())
+            } else if let Local::File(file, size) = local {
+                let guard = (
+                    pin.take(),
+                    second.take().map(|(_, pin)| pin),
+                    self.read_mark(digest),
+                );
+                Some(Body::file(file, 0, size, Box::new(guard)))
+            } else if let Local::Gone = local {
+                None
             } else {
                 match self.blob.get(digest, ByteRange::FULL).await {
                     Ok(stream) => {
