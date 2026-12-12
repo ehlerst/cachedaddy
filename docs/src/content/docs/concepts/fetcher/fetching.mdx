@@ -176,7 +176,9 @@ any other plan a 204 is an unexpected answer (502).
 listing as an entry of its own), and never on the runtime's workers, which serve every other
 request: a rewrite, a minimum release age's filter, a checksum document's scan, a dependency's
 resolution, decoding what upstream sent coded, the digest of a document made in memory and the
-codings derived from it all run on the blocking pool. Work on a document of at least 1 MiB
+codings derived from it all run on the blocking pool. Such work reads and writes its spool on
+its own thread, never on another of the pool's: once every thread held work waiting for one,
+none would run again. Work on a document of at least 1 MiB
 first takes one of a few slots (half the CPUs, at least one), queued in order, so a burst of big
 cold documents (a dozen 20-40 MB packuments of a popular release) cannot take every CPU nor hold
 each one's memory at once; smaller documents take milliseconds and never queue behind a big
