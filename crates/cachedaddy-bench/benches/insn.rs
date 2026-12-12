@@ -92,18 +92,12 @@ fn main() {
     // hundreds of thousands of instructions. In a run's setup it is not taken out by the
     // difference of the two runs, so one more thread in one of them moved a scenario's count per
     // iteration by up to 2%. The blocking tasks are leaf file work and never wait on each other,
-    // so one thread runs them all, in turn. Except a document's: deriving its variants encodes on
-    // a blocking thread that waits for the document's bytes, read on another, so `hit-doc` (and
-    // the smoke run, which runs it) has two, both started by every run's derivation. Idle for
-    // longer than a run, so none exits in one run and not the other (the default is ten
-    // seconds, which a run under Cachegrind can outlast).
-    let blocking = match args.first().map(String::as_str) {
-        None | Some("hit-doc") => 2,
-        Some(_) => 1,
-    };
+    // so one thread runs them all, in turn. Idle for longer than a run, so it never exits in one
+    // run and not the other (the default is ten seconds, which a run under Cachegrind can
+    // outlast).
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(blocking)
+        .max_blocking_threads(1)
         .thread_keep_alive(std::time::Duration::from_secs(3600))
         .build()
         .expect("a runtime");
