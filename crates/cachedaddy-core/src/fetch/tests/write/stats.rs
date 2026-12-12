@@ -50,11 +50,14 @@ async fn committed_saves_count_in_the_repositorys_group() {
     let download = w.download(&record("refs/heads/main", "deps-a"), None).await;
     assert_eq!(download.status, 200);
 
+    // Two saves of three calls, the refused reservation, a lookup and a download. Each is
+    // counted as its body ends, which the client may see first: every count is read once the
+    // group has all nine, and the cache's total, added before the group's, has them too.
+    let repository = w.repository("1", 9).await;
     let total = w.metrics.stats.totals("actions");
     assert_eq!((total.saves, total.saved_bytes), (2, 70_010));
-    // Two saves of three calls, the refused reservation, a lookup and a download.
-    let repository = w.repository("1", 9).await;
     assert_eq!(repository.requests, 9, "{repository:?}");
+    assert_eq!(total.requests, repository.requests, "{total:?}");
     assert_eq!((repository.saves, repository.saved_bytes), (2, 70_010));
     assert_eq!(repository.bytes_served, total.bytes_served);
     assert_eq!(w.metric("cachedaddy_actions_saves_total"), 2);
