@@ -35,6 +35,12 @@
 #   big-tls-N                      ... TLS with the client's default offer (the server's choice)
 #   small-plain-N, small-tls-N     a 10 KiB file, N clients each LOAD_AB_SMALL_REQUESTS times over
 #                                  one kept-alive connection (small-*-1: one client)
+#   doc-plain-N, doc-aes256-N      a compressible document (doc.json, a packument's shape, cached
+#                                  as mutable), asked as npm asks (`accept-encoding: gzip,
+#                                  deflate`) LOAD_AB_SMALL_REQUESTS times per client: its stored
+#                                  gzip coding. nginx's caches serve it plain, so leave them out
+#                                  (LOAD_AB_NGINX_CACHE=""); a build that streams documents never
+#                                  moves into kernel TLS, so leave it out of LOAD_AB_KTLS
 #   hs-pq-N, hs-x25519-N           the 10 KiB file over a new TLS connection per request, the
 #                                  client offering X25519MLKEM768 alone or X25519 alone
 #   <files>-<transport>-h2-<n>     ... over HTTP/2 (TLS's ALPN, or prior knowledge in plain HTTP):
@@ -241,6 +247,14 @@ head -c "${big}000000" /dev/urandom > big.bin
 head -c 10240 /dev/urandom > small.bin
 for size in 2048 14336 307200 5242880 104857600; do head -c "$size" /dev/urandom > "mix-$size.bin"; done
 for mb in 10 50 200 500; do head -c "${mb}000000" /dev/urandom > "pull-$mb.bin"; done
+# A packument's shape (the doc case): 9000 versions, about 2.3 MB of JSON, each version's
+# checksum random, so its gzip coding (some 450 KB) is not all repetition.
+awk 'BEGIN { srand(1); printf "{\"name\":\"example\",\"versions\":{"
+  for (i = 0; i < 9000; i++) {
+    sum = ""; for (j = 0; j < 40; j++) sum = sum sprintf("%x", int(rand() * 16))
+    printf "\"1.%d.0\":{\"name\":\"example\",\"version\":\"1.%d.0\",\"dist\":{\"tarball\":\"https://registry.example.org/example/-/example-1.%d.0.tgz\",\"shasum\":\"%s\"},\"dependencies\":{\"left\":\"^1.%d.0\"}},", i, i, i, sum, i % 50
+  }
+  printf "\"0.0.0\":{}}}" }' > doc.json
 cd ..
 workers=$(taskset -c "$cpus" nproc)
 cat > nginx/nginx.conf <<NGINX
@@ -401,6 +415,7 @@ path_prefix = "/files"
 upstream = "http://127.0.0.1:$origin/files"
 paths = ["/**"]
 class = "immutable"
+rules = [{ path = "/doc.json", class = "mutable", ttl = "7d" }]
 $cache_extra
 
 [blob]
@@ -486,6 +501,8 @@ case $transport in
   pq) opts+=(--curves X25519MLKEM768) ;;
   x25519) opts+=(--curves X25519) ;;
 esac
+# The document as npm asks for it, its coded bytes counted as they come (not decoded).
+[ "$files" != doc ] || opts+=(-H "accept-encoding: gzip, deflate")
 list() { # <worker>: the URLs one worker fetches, one per line
   case $files in
     big) for _ in $(seq $([ -n "$h2" ] && echo "$h2n" || { [ "$streams" = 1 ] && echo 3 || echo 1; })); do echo "$base/big.bin"; done ;;
@@ -493,6 +510,7 @@ list() { # <worker>: the URLs one worker fetches, one per line
       for mb in 500 200 50 10; do echo "$base/pull-$mb.bin"; done
       for i in $(seq "$pulln"); do if [ $((i % 3)) = 0 ]; then echo "$base/mix-14336.bin"; else echo "$base/mix-2048.bin"; fi; done ;;
     small | hs) for _ in $(seq "$([ "$files" = hs ] && echo "$hs" || echo "$small")"); do echo "$base/small.bin"; done ;;
+    doc) for _ in $(seq "$small"); do echo "$base/doc.json"; done ;;
     mix) mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I -c '
 import random, sys
 r = random.Random(int(sys.argv[2]))
@@ -605,9 +623,10 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
       if [ "$transport" != plain ] || [ -n "$BG_CLIENT" ]; then want_ktls=1; fi
     else
       # A build moves an HTTP/1.1 connection before its first file of 64 KiB or more (small.bin
-      # is not); HTTP/2 stays in user space.
+      # is not; doc.json's stored gzip coding is, for builds that send it as a file); HTTP/2
+      # stays in user space.
       if [ "$transport" != plain ] && [ "$h2_responses" = 0 ] &&
-        { [ "$files" = big ] || [ "$files" = mix ] || [ "$files" = pull ]; }; then
+        { [ "$files" = big ] || [ "$files" = mix ] || [ "$files" = pull ] || [ "$files" = doc ]; }; then
         want_ktls=1
       fi
       # The background's large downloads are over TLS whatever the case; a cold fill streams
