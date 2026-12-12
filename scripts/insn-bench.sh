@@ -33,6 +33,7 @@ RUNS=${INSN_RUNS:-1}
 PLAN="hit-small 20 1020
 hit-fields 20 1020
 hit-large 10 1010
+hit-doc 20 1020
 fill 2 12"
 
 die() { echo "insn-bench: $*" >&2; exit 2; }
