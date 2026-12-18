@@ -631,6 +631,43 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 
 </details>
 
+### TrueNAS SCALE (Docker / Custom App)
+
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR at `ghcr.io/yashau/cachedaddy:<version>`. Always pin an explicit version and SHA256 digest (never `:latest`).
+
+1. On TrueNAS SCALE, create a dataset/directory for the cache and config (owned by UID/GID `65532:65532`, the distroless `nonroot` user):
+
+   ```bash
+   mkdir -p /mnt/<pool>/cachedaddy/data /mnt/<pool>/cachedaddy/config
+   chown -R 65532:65532 /mnt/<pool>/cachedaddy/data
+   ```
+
+2. Place your `cachedaddy.toml` in `/mnt/<pool>/cachedaddy/config/cachedaddy.toml` (for example, caching Arch/Pacman, OCI/Docker, PyPI, or APT).
+
+3. Go to **Apps → Discover Apps → Custom App → Install via YAML** and paste:
+
+   ```yaml
+   services:
+     cachedaddy:
+       image: ghcr.io/yashau/cachedaddy:2026.12.7@sha256:df27030cc63f471e6d57fd1c98759d262619c9ff205f53147d0ece59c965fcce
+       container_name: cachedaddy
+       restart: unless-stopped
+       read_only: true
+       cap_drop:
+         - ALL
+       security_opt:
+         - no-new-privileges:true
+       ports:
+         - "8080:8080"
+         - "9464:9464"
+       volumes:
+         - /mnt/<pool>/cachedaddy/config/cachedaddy.toml:/etc/cachedaddy/cachedaddy.toml:ro
+         - /mnt/<pool>/cachedaddy/data:/var/lib/cachedaddy
+       command: ["serve", "--config", "/etc/cachedaddy/cachedaddy.toml"]
+   ```
+
+   *(Ports: `8080` for client traffic, `9464` for `/metrics`, `/stats`, and health probes; set `[admin] address = "0.0.0.0:9464"` in `cachedaddy.toml` if scraping `/metrics` from another host.)*
+
 ## 📖 Documentation
 
 The documentation is a site, **[docs.cachedaddy.dev](https://docs.cachedaddy.dev)**, deployed from
